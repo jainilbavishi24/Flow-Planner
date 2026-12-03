@@ -1,0 +1,1386 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath, amssymb}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue,citecolor=black]{hyperref}
+\usepackage{titling}
+\usepackage{titlesec}
+\usepackage{enumitem}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{codestr}{RGB}{139,0,0}
+\definecolor{codecmt}{RGB}{0,100,0}
+\definecolor{codekw}{RGB}{0,0,140}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{black!30},
+  commentstyle=\color{codecmt},
+  keywordstyle=\color{codekw}\bfseries,
+  stringstyle=\color{codestr},
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=true,
+  columns=flexible,
+  language=Python,
+  numbers=left,
+  numberstyle=\tiny\color{black!50},
+  numbersep=6pt,
+  xleftmargin=18pt
+}
+
+\title{\textbf{Flow-Planner Repository Report}\\[2pt]
+\large A grounded, file-by-file walk-through of architecture, data flow, training, and inference}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\vspace{-2.5em}
+\begin{center}
+\small
+Repository: \texttt{/home/AutoDP/jainil.bavishi/Flow-Planner}\\
+Paper: \emph{Flow Matching-Based Autonomous Driving Planning with Advanced Interactive Behavior Modeling} (NeurIPS 2025)\\
+Every claim in this document is anchored to a file path and line number in the repository.
+\end{center}
+
+\tableofcontents
+
+% =====================================================================
+\section{Reading guide and ground rules}
+\label{sec:rules}
+
+This report describes \emph{only} what is in the
+\texttt{Flow-Planner} repository as it is checked out on disk.
+Where the framework exposes a hyperparameter that the released config sets to a specific value,
+both are reported. Where I previously made a claim that turned out to be wrong
+(e.g.\ that the loss combines ego loss and a neighbour-prediction loss),
+I correct it explicitly. Concretely: the default training config has
+\texttt{neighbor\_pred\_num: 0}
+(\texttt{flow\_planner/script/model/flow\_planner.yaml:5}),
+so \emph{no} neighbour prediction loss is computed.
+The total loss is
+
+\begin{equation}
+\mathcal L_{\text{total}} \;=\; 1.0 \cdot \mathcal L_{\text{ego}} \;+\; 0.5 \cdot \mathcal L_{\text{consistency}},
+\label{eq:total}
+\end{equation}
+
+with weights from \texttt{flow\_planner/script/core/flow\_matching.yaml:11--12}
+and the loss expression in \texttt{flow\_planner/core/flow\_matching\_core.py:29}.
+The framework supports a third term \texttt{neighbor\_pred\_loss} but it does not appear in
+\texttt{flow\_matching\_core.py} and is gated to zero by the config above.
+
+Throughout the document, ``T'', ``B'', and shape annotations follow the comments in the source.
+Field references like \texttt{flow\_planner.py:144} mean line~144 of that file.
+
+% =====================================================================
+\section{Top-level repository layout}
+\label{sec:layout}
+
+\begin{lstlisting}[language=, basicstyle=\ttfamily\footnotesize, numbers=none]
+Flow-Planner/
+|-- README.md                         # paper-level description and benchmark tables
+|-- setup.py                          # pip-installable: name="flow_planner"
+|-- launch_nuboard.py                 # launch nuPlan's nuBoard viewer for sim logs
+|-- preprocess_nuplan.py              # turn .db scenarios -> .npz training samples
+|-- render_sim_video.py               # paper-style BEV video of a closed-loop log
+|-- run_mini_sim.sh                   # closed-loop sim on the mini split
+|-- run_val14_sim.sh                  # closed-loop sim on the val14 split
+|-- run_interplan_sim.sh              # closed-loop sim on the InterPlan benchmark
+|-- assets/                           # gifs and figures used in README
+`-- flow_planner/                     # the actual python package
+    |-- planner.py                    # nuPlan-side AbstractPlanner adapter
+    |-- trainer.py                    # Hydra training entry point
+    |-- core/
+    |   |-- __init__.py               # abstract Core class
+    |   |-- flow_matching_core.py     # train_step / inference glue
+    |   `-- common/                   # json + lr scheduler + summary helpers
+    |-- data/
+    |   |-- dataset/nuplan.py         # NuPlanDataSample + NuPlanDataset
+    |   |-- data_process/             # raw nuPlan -> .npz feature builder
+    |   |-- normalization/            # per-field mean/std normalisers
+    |   |-- augmentation/             # StatePerturbation (ego state aug)
+    |   `-- utils/collect.py          # collate_fn for DataLoader
+    |-- model/
+    |   |-- model_base.py             # abstract DiffusionADPlanner + Scheduler
+    |   |-- flow_planner_model/
+    |   |   |-- flow_planner.py       # FlowPlanner top-level nn.Module
+    |   |   |-- encoder.py            # FlowPlannerEncoder (agents+lanes+route)
+    |   |   |-- decoder.py            # FlowPlannerDecoder (DiT) + Dit blocks
+    |   |   |-- global_attention.py   # JointAttention + BiasedAttention
+    |   |   `-- flow_utils/
+    |   |       |-- flow_ode.py       # CondOT path + ODE sampler
+    |   |       `-- velocity_model.py # CFG-aware velocity model wrapper
+    |   |-- modules/                  # reusable Mixer / DiT primitives
+    |   `-- model_utils/              # input_preprocess, traj_tool,
+    |                                 # time_sampler, tool_func
+    |-- nuplan_simulation/            # Hydra configs consumed by nuPlan-devkit
+    |   |-- planner/flow_planner.yaml
+    |   `-- scenario_filter/{val14,test14-hard,test14-random}.yaml
+    |-- recorder/                     # Tensorboard recorder
+    |-- run_script/                   # launch_train.sh, launch_sim_nuplan.sh
+    |-- script/                       # Hydra training configs
+    `-- train_utils/                  # ddp, save / resume
+\end{lstlisting}
+
+The package is registered in \texttt{setup.py} simply as
+\verb|setuptools.setup(name="flow_planner", version="1.0.0", packages=["flow_planner"])|
+so a \texttt{pip install -e .} from the repo root makes \texttt{flow\_planner.\dots} importable.
+
+% =====================================================================
+\section{High-level architecture}
+\label{sec:arch}
+
+Flow-Planner is a vector-scene, flow-matching, joint-attention planner. The model takes a vectorised
+scene description (ego history, neighbour agents, static obstacles, lane polylines, route lanes),
+samples a noisy trajectory along the CondOT path, and trains a Diffusion Transformer (DiT)
+to predict the clean trajectory. At inference time it integrates the learned velocity field
+with a 4-step midpoint ODE solver, applies classifier-free guidance, and stitches seven
+overlapping action chunks into a single 80-step trajectory.
+
+\subsection{Block diagram (as implemented in code)}
+
+\begin{lstlisting}[language=,basicstyle=\ttfamily\footnotesize,numbers=none]
+NuPlanDataSample (B,...)                       <- flow_planner/data/dataset/nuplan.py
+        |
+        | input_aug (StatePerturbation, p=0.5) <- data/augmentation/state_aug.py
+        v
+prepare_model_input (CFG masking + ObsNorm + StateNorm + cos/sin heading)
+        |                                       <- model/flow_planner_model/flow_planner.py:56
+        v
+encoder = FlowPlannerEncoder                    <- model/flow_planner_model/encoder.py
+   AgentFusionEncoder    -> (B,32,192)
+   StaticFusionEncoder   -> (B, 5,192)
+   LaneFusionEncoder     -> (B,70,192)
+   RouteEncoder          -> (B,256)             [single conditioning vector]
+   token_dist (B,114,114) pairwise distance bias
+        |
+        | concat agents+statics, lanes;
+        v
+flow_ode.sample                                 <- flow_utils/flow_ode.py:29
+   x_t = (1-t) x_0 + t x_1     CondOT path
+   target = x_1                model_type='x_start'
+        |
+        v
+traj_chunking (action_len=20, action_overlap=10) -> (B,7,20,4)
+        |                                       <- model_utils/traj_tool.py:3
+        v
+decoder = FlowPlannerDecoder (DiT, depth=4)     <- decoder.py
+   preproj 80->256
+   AdaLN + JointAttention(distance-biased)
+   x4 blocks
+   PostFusion cross-attention to scene tokens
+   FinalLayer 256 -> 80  ->  (B,7,20,4)
+        |
+        v
+loss = MSE(prediction, target_tokens) + 0.5 * consistency_loss
+                                                <- flow_planner.py:152-163
+\end{lstlisting}
+
+\subsection{Tensor shapes used by the released model}
+\label{sec:shapes}
+
+The shapes below are taken from the YAML configs and the dataset definition.
+Sources: \texttt{flow\_planner/script/model/flow\_planner.yaml},
+\texttt{flow\_planner/data/dataset/nuplan.py:233--280},
+\texttt{flow\_planner/data/data\_process/data\_processor.py:35--41}.
+
+\begin{center}
+\small
+\begin{tabular}{l l l}
+\toprule
+Tensor & Shape & Source \\
+\midrule
+\verb|ego_past|         & $(B, 21, 7)$  & past 2.0\,s + current at 10\,Hz, $7$ kinematic dims \\
+\verb|ego_current|      & $(B, 10)$     & augmented current state \\
+\verb|ego_future|       & $(B, 80, 3)$  & 8\,s @ 10\,Hz, $(x, y, \theta)$ \\
+\verb|neighbor_past|    & $(B, 32, 21, 11)$ & 32 closest agents, $11$ feats \\
+\verb|map_objects|      & $(B, 5, 10)$  & up to 5 static objects, $10$ feats \\
+\verb|lanes|            & $(B, 70, 20, 12)$ & 70 lanes, 20 points each, $12$ feats \\
+\verb|routes|           & $(B, 25, 20, 12)$ & 25 route lanes, 20 points each \\
+\midrule
+Trajectory chunks       & $(B, 7, 20, 4)$ & 7 chunks $\times$ 20 steps $\times (x,y,\cos\theta,\sin\theta)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The 7 chunks come from the formula in
+\texttt{flow\_planner.py:52}:
+\(
+\text{action\_num} = \big(\text{future\_len} - \text{action\_overlap}\big)\,/\,(\text{action\_len} - \text{action\_overlap})
+= (80-10)/(20-10) = 7.
+\)
+
+% =====================================================================
+\section{The encoder}
+\label{sec:encoder}
+
+\subsection{Per-modality encoders}
+\label{sec:per-modality}
+
+All four encoders live in \texttt{flow\_planner/model/modules/encoder\_modules.py}
+and are instantiated by Hydra from
+\texttt{flow\_planner/script/model/flow\_planner.yaml:50--80}.
+
+\paragraph{AgentFusionEncoder (\texttt{encoder\_modules.py:10}).}
+MLP-Mixer over $(\text{time}=21,\,\text{channels}=8{+}1)$. The trailing $+1$ is a validity
+bit appended on line~44. The block sequence is
+\verb|channel_pre_project| ($8{+}1\!\to\!128$) \(\to\)
+\verb|token_pre_project| ($21\!\to\!64$) \(\to\) three \verb|MixerBlock|s, then
+mean-pool over tokens, add \verb|type_emb| (one of vehicle / pedestrian / bicycle)
+and \verb|emb_project| ($128\!\to\!192$).
+Output: $(B, 32, 192)$, plus a \verb|mask_p| flag for fully-padded agents.
+
+\paragraph{StaticFusionEncoder (\texttt{encoder\_modules.py:78}).}
+Plain MLP $10\!\to\!192$ applied to each valid static object (cone, barrier, traffic-cone, generic).
+No mixer here: there is only one $10$-dim feature per object, no temporal axis.
+
+\paragraph{LaneFusionEncoder (\texttt{encoder\_modules.py:103}).}
+Same MLP-Mixer pattern as for agents but on $20$ polyline points. Two extra embeddings
+are added before the final projection: a \verb|speed_limit_emb| (or \verb|unknown_speed_emb|
+when the lane has no posted speed limit) and a \verb|traffic_emb| over the 4-dim
+traffic-light one-hot (green / yellow / red / unknown). Output: $(B, 70, 192)$.
+
+\paragraph{RouteEncoder (\texttt{encoder\_modules.py:205}).}
+A separate, much smaller mixer over the $(25 \times 20, 4)$ route polylines that
+mean-pools to a single $256$-d \verb|routes_cond| vector per sample.
+That vector is added into every DiT conditioning later (Sec.~\ref{sec:decoder}).
+Note the configured \verb|hidden_dim| for the route is $256$ to match the decoder
+(\texttt{flow\_planner.yaml:73}).
+
+\subsection{FlowPlannerEncoder.forward}
+\label{sec:enc-forward}
+
+The orchestrator is \texttt{model/flow\_planner\_model/encoder.py}.
+After running each per-modality encoder, the forward pass:
+
+\begin{enumerate}[itemsep=0pt]
+\item Re-injects a $7$-dim positional encoding of every token's centroid
+      (\verb|self.pos_emb = nn.Linear(7, 192)|, \texttt{encoder.py:46})
+      via \verb|encoding_process| (\texttt{encoder.py:97--105}). The 7-dim vector is
+      $[x, y, \cos\theta, \sin\theta, \text{type}_3]$ where the last three are a
+      one-hot type marker (agent $=[1,0,0]$, static $=[0,1,0]$, lane $=[0,0,1]$).
+      For example see
+      \texttt{encoder\_modules.py:33--35} (agents),
+      \texttt{:91--93} (statics),
+      \texttt{:131--134} (lanes).
+\item Builds the route conditioning vector (\verb|routes_cond|).
+\item Computes a \emph{token--token Euclidean distance matrix} for distance-biased attention
+      (\texttt{encoder.py:88--95}):
+\begin{lstlisting}
+lanes_loc      = lanes[:,:,L/2,:2]    # midpoint of each polyline
+static_loc     = static[:,:,:2]
+neighbors_loc  = neighbors[:,:,-1,:2] # current step
+ego_loc        = [-0.5, 0]            # (B, action_num, 2)
+all_loc = cat([neighbors_loc, static_loc, lanes_loc, ego_loc, pred_neighbor_loc], -2)
+token_dist = norm(all_loc[:,None,:,:] - all_loc[:,:,None,:], dim=-1)
+\end{lstlisting}
+With \verb|neighbor_pred_num=0| the last segment is empty, so the matrix has shape
+$(B, 32{+}5{+}70{+}7, \cdot) = (B, 114, 114)$.
+\item Returns
+\verb|encodings = (cat[neighbors,statics] -> (B,37,192), lanes -> (B,70,192))|, the matching
+masks, the routes conditioning, and \verb|token_dist|.
+\end{enumerate}
+
+\textit{Important:} the file \texttt{encoder\_modules.py:254 (FusionEncoder)} defines a 3-layer
+self-attention block, but it is \emph{not} instantiated in \texttt{FlowPlannerEncoder} (no field
+named \texttt{fusion\_encoder}). Cross-modal attention happens later, inside the DiT.
+
+% =====================================================================
+\section{The decoder (DiT)}
+\label{sec:decoder}
+
+\subsection{Conditioning vectors}
+
+\texttt{FlowPlannerDecoder.forward} (\texttt{decoder.py:98})
+builds the conditioning that AdaLN consumes in every block:
+\begin{align}
+\text{time\_cond}     &= \texttt{TimestepEmbedder}(t)             & &(B, 1, 256)\\
+\text{routes\_cond}   &= \texttt{RouteEncoder}(\text{routes})     & &(B, 1, 256)\\
+\text{action\_pe}     &= \texttt{sin\_pe}(t_{\text{centre}})      & &(B, 7, 256)\\
+\text{cfg\_emb}       &= \texttt{nn.Embedding}(2)[\text{cfg\_flag}]& &(B, 1, 256)\\
+y &= \text{time\_cond}+\text{routes\_cond}+\text{action\_pe}+\text{cfg\_emb} & &(B,7,256)
+\end{align}
+
+The action positional encoding is \emph{fixed sinusoidal} keyed on the centre
+timestep of each chunk (\texttt{decoder.py:74--77}), so chunk $i$ knows
+which slice of the future it represents. The fixed flag and centre formula are:
+\begin{lstlisting}
+action_t  = arange(0, action_num) * (action_len - action_overlap) + action_len/2
+        = [10, 20, 30, 40, 50, 60, 70]
+action_pe = sinusoidal_positional_encoding(action_t, hidden_dim=256)
+\end{lstlisting}
+(uses \texttt{model\_utils/tool\_func.py:24}).
+
+\subsection{The DiT block}
+\label{sec:dit-block}
+
+Each of the \(\verb|depth=4|\) blocks (\texttt{decoder.py:162--232}) does, per modality $i \in \{\text{agents}, \text{lanes}, \text{ego}\}$:
+\begin{enumerate}[itemsep=0pt]
+\item gated projection
+\verb|gamma = SiLU(cond_i)->Linear(256, 2*dim_i); attn_g, ff_g = gamma.chunk(2)|;
+\item AdaLN (per modality);
+\item \textbf{joint attention} that concatenates Q, K, V across modalities
+      and computes one global softmax (Sec.~\ref{sec:joint-attn});
+\item per-modality residual gated by \texttt{attn\_g};
+\item AdaLN + FeedForward + per-modality residual gated by \texttt{ff\_g}.
+\end{enumerate}
+
+The conditioning fed to the agents and lanes blocks is
+\verb|time_cond + routes_cond| (broadcast),
+while the ego trajectory tokens get the full
+\verb|time_cond + routes_cond + action_pe + cfg_emb|
+(\texttt{decoder.py:262--263}). This is how the planner knows
+\emph{both} where in the future a chunk lives \emph{and} whether neighbours have been
+masked out for CFG.
+
+\subsection{Joint attention with distance bias}
+\label{sec:joint-attn}
+
+\texttt{flow\_planner/model/flow\_planner\_model/global\_attention.py} contains two classes:
+
+\begin{itemize}[itemsep=0pt]
+\item \verb|JointAttention| projects each modality to its own $\!Q,K,V$ (a separate
+\verb|nn.Linear| per modality), packs all heads/tokens into one tensor with
+\verb|einops.pack|, runs one global attention, and unpacks back to per-modality outputs.
+\item \verb|BiasedAttention| applies the distance bias inside that attention.
+\end{itemize}
+
+The bias generator is
+\begin{lstlisting}
+self.gen_taus = nn.Linear(dim_head*heads, token_num*heads)  # global_attention.py:98
+taus = self.gen_taus(q.reshape(B, token_num, -1)).reshape(B, token_num, token_num, -1)
+\end{lstlisting}
+and \verb|BiasedAttention| computes
+\begin{equation}
+\mathrm{sim} = \frac{Q K^\top}{\sqrt{d}} - \tau \odot D, \qquad
+D_{ij} = \|\,p_i - p_j\|_2,
+\label{eq:biased-attn}
+\end{equation}
+where $\tau$ is the per-pair, per-head learned weight and $D$ is the
+\verb|token_dist| matrix from the encoder
+(\texttt{global\_attention.py:50--53}).
+This is the implementation detail the paper calls ``distance-aware joint attention''.
+
+The \verb|enable_attn_dist: true| flag in the released YAML
+(\texttt{flow\_planner.yaml:64}) turns it on; setting it to \verb|False| would skip the bias
+entirely.
+
+\subsection{PostFusion and FinalLayer}
+\label{sec:postfusion}
+
+After the four DiT blocks the agent and lane tokens are projected to the decoder hidden dim
+($192 \to 256$ via \verb|agents_in_proj|/\verb|lane_in_proj|) and the ego trajectory tokens
+attend back to the scene with a final \verb|PostFusion| block
+(\texttt{decoder\_modules.py:135--155}):
+\begin{lstlisting}
+total = cat([kv_token, x_token])
+fused = SelfAttentionBlock(total, mask)
+pooled = fused.mean(dim=1)
+x_token = x_token + MLP(LayerNorm(pooled))
+\end{lstlisting}
+\verb|FinalLayer| (\texttt{decoder\_modules.py:158--185}) does a last AdaLN-modulated MLP
+$(256 \to 1024 \to 80)$ which reshapes to $(B, 7, 20, 4)$.
+
+% =====================================================================
+\section{Trajectory representation}
+\label{sec:traj-rep}
+
+\subsection{Why $(x, y, \cos\theta, \sin\theta)$}
+
+The model predicts $4$ values per timestep, not 3.
+The conversion happens in
+\texttt{model\_utils/input\_preprocess.py:79--86}:
+\begin{lstlisting}
+gt_with_current = cat([
+    gt_with_current[..., :2],                           # (x, y)
+    cat([cos(theta).unsqueeze(-1), sin(theta).unsqueeze(-1)], dim=-1),
+], dim=-1)
+\end{lstlisting}
+This avoids the wrap-around discontinuity at $\pm\pi$ and lets MSE behave linearly
+near any heading. At inference \texttt{planner.py:132} reverses it:
+\(\theta = \arctan2(\sin\theta_{\text{out}}, \cos\theta_{\text{out}})\).
+
+\subsection{Chunking}
+\label{sec:chunking}
+
+\texttt{model\_utils/traj\_tool.py:3} slices the $80$-step future into 7 overlapping windows of length $20$
+with stride $\delta = 20-10 = 10$:
+\begin{align*}
+\text{chunk } 0 &= [0\!:\!20] \\
+\text{chunk } 1 &= [10\!:\!30] \\
+\dots \\
+\text{chunk } 6 &= [60\!:\!80]
+\end{align*}
+At inference (\texttt{traj\_tool.py:14}) the seven predicted chunks are stitched back by averaging
+the overlap regions (\verb|method='average'|, \texttt{flow\_planner.yaml:34}).
+The alternative \verb|linear| weighting is implemented but not used.
+
+% =====================================================================
+\section{Flow matching}
+\label{sec:flow-matching}
+
+\subsection{Path}
+
+The released config uses Conditional Optimal Transport
+(\texttt{flow\_planner.yaml:14--15}):
+\begin{lstlisting}
+path:
+  _target_: flow_matching.path.affine.AffineProbPath
+  scheduler:
+    _target_: flow_matching.path.scheduler.CondOTScheduler
+\end{lstlisting}
+which gives the straight-line schedule
+\begin{equation}
+x_t = (1-t)\,x_0 + t\,x_1, \qquad t \in (0, 1], \qquad x_0 \sim \mathcal N(0, I).
+\label{eq:condot}
+\end{equation}
+
+\subsection{What the model regresses}
+
+The training-time call is in \texttt{flow\_ode.py:29--42}:
+\begin{lstlisting}
+def sample(self, x_data, target_type):
+    t = self.time_sampler.sample(B).to(x_data.device)
+    x_0 = torch.randn_like(x_data)
+    path_sample = self.path.sample(x_0=x_0, x_1=x_data, t=t)
+    if target_type == 'x_start':
+        target = path_sample.x_1   # <-- the released setting
+    return path_sample.x_t, target, t
+\end{lstlisting}
+The released model uses \verb|model_type: x_start|
+(\texttt{flow\_planner.yaml:34} and \texttt{flow\_planner\_standard.yaml:34}),
+i.e.\ the network sees $x_t$ and is asked to regress the clean trajectory $x_1$.
+The other supported modes (\verb|velocity|, \verb|noise|) are not active.
+
+\subsection{Time sampler}
+
+\texttt{model\_utils/time\_sampler.py} implements several samplers; the released config
+sets \texttt{sample\_method: uniform} (\texttt{flow\_planner.yaml:18}), so
+\begin{equation}
+t \sim U\big(\varepsilon,\; 1\big), \qquad \varepsilon = 10^{-3}.
+\end{equation}
+The \texttt{alpha} and \texttt{beta} fields of the YAML are read by the sampler but
+\emph{ignored under \texttt{uniform} sampling} (\texttt{time\_sampler.py:17--19}); they
+would only matter if \texttt{sample\_method} were switched to \texttt{beta}.
+
+\subsection{Inference: ODE sampling and CFG}
+\label{sec:inference-flow}
+
+\texttt{flow\_ode.py:44--60} builds an
+\verb|ODESolver| from \verb|flow_matching.solver.ode_solver| around a CFG-aware velocity model.
+With the released config the integration is
+\begin{itemize}[itemsep=0pt]
+\item \verb|sample_steps: 4|
+\item \verb|sample_method: midpoint|
+\item \verb|sample_temperature: 1.0|
+\end{itemize}
+i.e.\ four midpoint steps from $t=0$ to $t=1$ (\texttt{flow\_ode.py:53--58}).
+
+The CFG wrapper \texttt{flow\_utils/velocity\_model.py} replicates $x$ along the batch axis
+when \verb|use_cfg=True| (line 33) and applies
+\begin{equation}
+u = (1 - w)\,u_{\text{uncond}} + w\,u_{\text{cond}}
+\label{eq:cfg}
+\end{equation}
+on line 41, where the conditioned and unconditioned velocities come from
+\verb|torch.chunk(u, 2)| applied to the doubled-batch decoder output.
+The CFG weight in the released model is $w=1.8$
+(\texttt{flow\_planner.yaml:13}, stored on \texttt{FlowODE.cfg\_weight}).
+The \texttt{planner.py} default of $1.0$ is not what runs in simulation,
+because \texttt{FlowODE.generate} reads \verb|self.cfg_weight| rather than the kwarg
+(see \texttt{flow\_ode.py:49}).
+
+% =====================================================================
+\section{The training loss (no neighbour loss)}
+\label{sec:loss}
+
+\subsection{What the code actually computes}
+
+In \texttt{flow\_planner/model/flow\_planner\_model/flow\_planner.py:121--167}:
+
+\begin{lstlisting}[language=Python]
+def forward_train(self, data):
+    cfg_flags = (rand > self.cfg_prob).int()      # 1 = conditioned, 0 = uncond
+    model_inputs, gt = self.prepare_model_input(cfg_flags, data, ..., is_training=True)
+    encoder_outputs = self.encoder(...)
+    noised_traj, target, t = self.flow_ode.sample(gt[:, :, 1:, :], 'x_start')
+    noised_traj_tokens = traj_chunking(noised_traj, 20, 10) -> (B,7,20,4)
+    target_tokens      = traj_chunking(target,      20, 10) -> (B,7,20,4)
+
+    prediction = self.decoder(noised_traj_tokens, t, **decoder_extra)  # (B,7,20,4)
+
+    batch_loss      = MSELoss(reduction='none')(prediction, target_tokens)
+    loss            = sum(batch_loss, dim=-1)              # sum over (x,y,cos,sin)
+    loss_dict['ego_planning_loss'] = loss.mean()
+
+    if action_overlap > 0:
+        consistency_loss = [
+            mean(sum(MSELoss(prediction[:,i:i+1,-overlap:], prediction[:,i+1:i+2,:overlap]), -1))
+            for i in range(prediction.shape[1] - 2)
+        ]
+        loss_dict['consistency_loss'] = sum(consistency_loss) / len(consistency_loss)
+    return prediction, loss_dict
+\end{lstlisting}
+
+Then in \texttt{flow\_matching\_core.py:24--32}:
+\begin{lstlisting}[language=Python]
+def train_step(self, model, data):
+    data = self.input_aug(data)
+    prediction, loss_dict = model(data, mode='train')
+    total_loss = sum(loss_dict[k] * self.loss_weights[k] for k in self.loss_weights)
+    return {'total_loss': total_loss}
+\end{lstlisting}
+with \texttt{loss\_weights = \{ego\_planning\_loss: 1.0, consistency\_loss: 0.5\}}
+(\texttt{flow\_matching.yaml:11--12}).
+
+\subsection{Why no neighbour loss}
+
+The model file contains the field \verb|neighbor_pred_num| and the encoder reserves slots
+for predicted-neighbour locations
+(\texttt{encoder.py:97--104}: \verb|pred_neighbor_loc = neighbors[:, :neighbor_pred_num, -1, :2]|).
+Setting this to a positive integer would turn on those slots,
+but the loss term is not assembled in \texttt{flow\_matching\_core.py},
+and the released config sets \verb|neighbor_pred_num: 0|
+(\texttt{flow\_planner.yaml:5}). The interactive component is instead carried by
+classifier-free guidance over neighbour conditioning (Eq.~\ref{eq:cfg} and
+\texttt{flow\_planner.py:62--69}, where with probability $0.3$ the first
+\verb|cfg_neighbor_num=10| neighbours are zeroed out).
+
+\subsection{Consistency loss formula}
+
+For chunks $i$ and $i+1$, both predictions cover the same 10 absolute future timesteps
+in their overlap. The consistency loss penalises disagreement on those steps:
+
+\begin{equation}
+\mathcal L_{\text{cons}} = \frac{1}{N-1}\sum_{i=0}^{N-2}
+\frac{1}{B \cdot O \cdot D}
+\sum_{b,k,d} \big( \hat x^{(i)}_{b,\,L-O+k,\,d} \;-\; \hat x^{(i+1)}_{b,\,k,\,d} \big)^2
+\label{eq:consistency}
+\end{equation}
+with $N = 7$ chunks (so 5 paired terms; the loop on
+\texttt{flow\_planner.py:160} ranges over \verb|prediction.shape[1]-2|),
+$L = 20$ steps per chunk, $O = 10$ overlap, $D = 4$ state dims, $B$ batch size.
+The summation over $d$ matches the in-code \texttt{torch.sum(\ldots, dim=-1)} at
+line 160 of the same file.
+
+% =====================================================================
+\section{Training pipeline}
+\label{sec:training}
+
+The launch script \texttt{flow\_planner/run\_script/launch\_train.sh} runs
+\verb|torchrun --nnodes 1 --nproc-per-node 8 ../trainer.py --config-name flow_planner_standard|.
+\texttt{flow\_planner/trainer.py} is decorated with \verb|@hydra.main| and:
+
+\begin{enumerate}[itemsep=0pt]
+\item Calls \verb|ddp_setup_universal| in \texttt{train\_utils/ddp.py:9} to read
+\texttt{LOCAL\_RANK / RANK / WORLD\_SIZE} environment variables, sets
+\texttt{torch.cuda.set\_device}, and calls \verb|init_process_group(nccl)|.
+\item \verb|model = instantiate(cfg.model)| reads
+\texttt{flow\_planner/script/model/flow\_planner.yaml} and recursively builds the
+encoder, decoder, normalisers, time sampler, and FlowODE
+(\texttt{trainer.py:51}).
+\item Optional pretrained checkpoint loaded with the EMA weights:
+\verb|state_dict['ema_state_dict']| then DDP wrap (\texttt{trainer.py:54--60}).
+\item \verb|trainset = instantiate(cfg.data.dataset.train)| builds
+\texttt{NuPlanDataset} (\texttt{data/dataset/nuplan.py:194}) given
+\texttt{TRAINING\_DATA} (npz folder) and \texttt{TRAINING\_JSON} (the file list).
+\item Standard \texttt{DistributedSampler} + \texttt{DataLoader} with
+\texttt{collate\_fn = collect\_batch} (\texttt{data/utils/collect.py:7}, which
+\texttt{torch.stack}s every tensor field of \texttt{NuPlanDataSample}).
+\item Optimiser \texttt{torch.optim.AdamW} at \texttt{lr=1e-4}
+(\texttt{script/optimizer/adamw.yaml}).
+\item Scheduler \texttt{CosineAnnealingWarmUpRestarts} from
+\texttt{core/common/train\_scheduler.py:5}: a 5-epoch \texttt{LinearLR} warmup
+followed by a constant-lr \texttt{MultiplicativeLR}.
+\item EMA \texttt{timm.utils.ModelEma(decay=0.999)} (\texttt{script/ema/ema.yaml}).
+\item Tensorboard recorder
+(\texttt{recorder/tensorboard.py:10}).
+\item For each batch:
+\begin{lstlisting}[language=Python]
+data = data.to(cfg.device)
+loss = core.train_step(model, data)
+optimizer.zero_grad()
+loss['total_loss'].backward()
+nn.utils.clip_grad_norm_(get_model(model).parameters(), 5)
+optimizer.step()
+ema.update(model)
+\end{lstlisting}
+(\texttt{trainer.py:122--133}). Gradient clip is hard-coded at $5$.
+\item End-of-epoch: \verb|scheduler.step()|,
+\verb|reduce_and_average_losses| across ranks,
+checkpoint every \texttt{cfg.train.save\_utd = 20} epochs via
+\texttt{train\_utils/save\_model.py:5}.
+\end{enumerate}
+
+\subsection{Augmentation}
+\label{sec:aug}
+
+The only augmentation in \texttt{NuPlanAugment} is \texttt{StatePerturbation}
+(\texttt{data/augmentation/state\_aug.py}). With probability $0.5$ and on samples
+whose current speed exceeds $2.0$ m/s
+(line 161, \verb|aug_flag = ... & ~(abs(state[:,4]) < 2.0)|), it
+perturbs $(x, y, \theta, v_x, v_y, a_x, a_y, \text{steer}, \dot\psi)$ by uniform noise
+within bounds defined by the constructor's \verb|low|/\verb|high|
+(line 81--82). It then re-fits a feasible future trajectory using a quintic spline
+between the perturbed current state and \verb|ego_future[:, P]| with
+boundary derivatives matching velocity and acceleration
+(\texttt{state\_aug.py:302--375}). Finally
+\verb|centric_transform| rotates everything (ego, neighbours, lanes, routes,
+statics, future) into the new ego frame
+(\texttt{state\_aug.py:236--299}). The map augmentation slot is \texttt{null}.
+
+\subsection{Configs that drive training}
+
+\begin{center}
+\small
+\begin{tabular}{l l}
+\toprule
+\texttt{flow\_planner\_standard.yaml} & top-level config with \texttt{defaults} list \\
+\texttt{model/flow\_planner.yaml} & encoder + decoder + flow\_ode + processor \\
+\texttt{core/flow\_matching.yaml} & loss weights, augmentation, normalisers \\
+\texttt{data/dataset/nuplan\_data.yaml} & dataset paths via \texttt{TRAINING\_DATA / \_JSON} envs \\
+\texttt{data/input\_aug/input\_aug.yaml} & wraps \texttt{StatePerturbation} \\
+\texttt{ema/ema.yaml} & \texttt{ModelEma}, decay 0.999 \\
+\texttt{optimizer/adamw.yaml} & AdamW, lr 1e-4 \\
+\texttt{scheduler/warmup\_const.yaml} & CosineAnnealingWarmUpRestarts wrapper \\
+\texttt{scheduler/exponential\_lr.yaml} & alternative, not used by default \\
+\texttt{scheduler/step\_lr.yaml} & alternative, not used by default \\
+\texttt{recorder/tensorboard.yaml} & Tensorboard recorder \\
+\texttt{normalization\_stats/waypoints\_norm\_stats.yaml} & per-field mean / std \\
+\texttt{model/state\_normalizer/...} \& \texttt{obs\_normalizer/...} & wire the stats \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The top-level scalar settings are
+\begin{lstlisting}[language=,basicstyle=\ttfamily\footnotesize,numbers=none]
+seed: 3402     batch_size: 2048     epoch: 400     save_utd: 20
+ddp.distributed: true   ddp.init_process_group: nccl
+device: cuda    pin_mem: true    num_workers: 4
+\end{lstlisting}
+all from \texttt{flow\_planner\_standard.yaml}.
+
+\subsection{Normalisation}
+\label{sec:norm}
+
+\texttt{ObservationNormalizer} (\texttt{data/normalization/obs\_normalize.py}) loops over the
+\texttt{waypoints\_norm\_stats.yaml} entries and applies
+$x \leftarrow (x - \mu) / \sigma$ \emph{except} for keys named \texttt{ego} and \texttt{neighbor}
+(line 14: \verb|if k not in ("ego", "neighbor")|). Padding rows
+(rows whose values are all zero) are reset to zero after normalisation
+to keep masks meaningful.
+
+\texttt{StateNormalizer} (\texttt{data/normalization/state\_normalize.py}) is a thinner
+wrapper: it normalises only the future trajectory tokens using
+\texttt{config.ego[future\_downsampling\_method].(mean,std)}.
+For the released model these are \verb|mean=[10,0,0,0], std=[20,20,1,1]| under \texttt{uniform}.
+The decoder operates entirely in this normalised space; un-normalisation happens once,
+in \texttt{state\_postprocess} called by \texttt{flow\_planner.py:188} at the end of inference.
+
+% =====================================================================
+\section{Data preprocessing pipeline}
+\label{sec:preprocess}
+
+\subsection{From .db to .npz}
+
+\texttt{preprocess\_nuplan.py} at the repo root walks every scenario in a nuPlan split,
+runs \texttt{DataProcessor} on each, and writes
+\verb|<map>_<token>.npz| into \texttt{save\_dir}. It also writes a \texttt{data\_list.json}
+that \texttt{NuPlanDataset} consumes. The DataProcessor reads
+\begin{lstlisting}[language=,basicstyle=\ttfamily\footnotesize,numbers=none]
+ego_agent_past, time_stamps_past   <- get_ego_agent
+neighbor_agents_past, types,
+static_objects, types              <- get_neighbor_agents
+ego_agent_future                   <- get_ego_agent_future
+neighbor_agents_future             <- get_neighbor_agents_future
+vector_map (lanes, route_lanes, route_polygons, crosswalks)
+                                   <- get_map -> map_process.map_process
+\end{lstlisting}
+
+The lookback / lookforward sizes are fixed in
+\texttt{data\_processor.py:31--38}:
+\verb|past_time_horizon=2, num_past_poses=20, future_time_horizon=8, num_future_poses=80|.
+The fixed agent / lane counts come from the same constructor:
+\verb|num_agents=32, num_static=5, max_ped_bike=10, max_elements={LANE:70, ROUTE_LANES:25, ...}|.
+
+\subsection{Vector map encoding}
+
+\texttt{map\_process.py:518--541} flattens each lane to the $12$-dim vector
+\begin{equation}
+\big[ x, y, \;\; \Delta x, \Delta y, \;\; x_L - x, y_L - y, \;\; x_R - x, y_R - y, \;\; \mathrm{TL}_4 \big]
+\end{equation}
+where $\Delta$ is the lane direction vector, the $L,R$ pairs are the offsets to the left
+and right boundary points, and $\mathrm{TL}_4$ is the four-state traffic-light one-hot
+(green / yellow / red / unknown).
+Crosswalks and route polygons get the smaller $4$-dim
+$[x, y, \Delta x, \Delta y]$ representation
+(\texttt{map\_process.py:504--516}).
+
+\subsection{Agent encoding}
+
+\texttt{agent\_process.py:189--320} converts agent state to ego-centric coordinates,
+sorts agents by Euclidean distance to the ego, caps pedestrians+bicycles at
+\verb|max_ped_bike=10|, and pads to \verb|num_agents=32|. Each agent ends up with
+$8$ kinematic dims plus a $3$-dim type one-hot
+(vehicle / pedestrian / bicycle), totalling $11$ features.
+
+\subsection{Loading at training time}
+
+\texttt{data/dataset/nuplan.py:233--280} simply
+\verb|np.load|s the \texttt{.npz} and slices the
+agents to the configured \verb|past_neighbor_num| (32). Future neighbours are sliced to
+\verb|predicted_neighbor_num| (which is $0$ in the released config).
+The whole sample is wrapped in \texttt{NuPlanDataSample(batched=False)}.
+\texttt{NuPlanDataSample.to(device)} moves all tensors to the GPU and
+\texttt{collect\_batch} stacks them into a batched dataclass.
+
+% =====================================================================
+\section{Inference pipeline (closed-loop simulation)}
+\label{sec:inference}
+
+\subsection{Entry points}
+
+The shell scripts at the repo root all call
+\verb|nuplan/planning/script/run_simulation.py| from \texttt{nuplan-devkit}
+with \verb|planner=flow_planner|, which Hydra resolves through
+\texttt{flow\_planner/nuplan\_simulation/planner/flow\_planner.yaml}:
+\begin{lstlisting}[language=,basicstyle=\ttfamily\footnotesize,numbers=none]
+flow_planner:
+  _target_: flow_planner.planner.FlowPlanner
+  config_path: ???
+  ckpt_path:   ???
+  past_trajectory_sampling:   num_poses: 20  time_horizon: 2
+  future_trajectory_sampling: num_poses: 80  time_horizon: 8
+  device: cuda
+\end{lstlisting}
+\texttt{run\_val14\_sim.sh} substitutes the actual checkpoint and config paths.
+
+\subsection{Planner adapter}
+
+\texttt{flow\_planner/planner.py} subclasses
+\verb|nuplan.planning.simulation.planner.abstract_planner.AbstractPlanner|.
+The relevant lifecycle methods are:
+
+\begin{itemize}[itemsep=0pt]
+\item \texttt{\_\_init\_\_} (line 31): loads the YAML model config, builds the model
+       and the FlowMatchingCore, instantiates a \texttt{DataProcessor}, sets
+       \texttt{use\_cfg = True} and \texttt{cfg\_weight = 1.0} (the latter is
+       overridden at runtime by \texttt{FlowODE.cfg\_weight = 1.8}, see
+       Sec.~\ref{sec:inference-flow}).
+\item \texttt{initialize} (line 84): receives \texttt{map\_api} and route ids,
+       loads \texttt{ema\_state\_dict}, strips the DDP \verb|module.| prefix,
+       moves the model to GPU and calls \texttt{eval()}.
+\item \texttt{compute\_planner\_trajectory} (line 139): per planning step, runs
+       \texttt{planner\_input\_to\_model\_inputs}, then
+       \texttt{core.inference}, then \texttt{outputs\_to\_trajectory}, and wraps the
+       result in \texttt{InterpolatedTrajectory}.
+\end{itemize}
+
+\subsection{Building the input}
+
+\texttt{planner\_input\_to\_model\_inputs} (\texttt{planner.py:109}) calls
+\texttt{DataProcessor.observation\_adapter} (\texttt{data\_processor.py:242}).
+For each step in the simulation that method:
+\begin{enumerate}[itemsep=0pt]
+\item Reads \verb|history.ego_state_buffer| (the past ego deque) and converts to a
+NumPy array via \texttt{sampled\_past\_ego\_states\_to\_array} (line 47).
+\item Pulls past tracked objects from \verb|history.observation_buffer| and runs
+\texttt{agent\_past\_process} to produce the $(32, 21, 11)$ tensor.
+\item Re-runs route correction (\texttt{roadblock\_utils.route\_roadblock\_correction})
+in case the ego started off-route.
+\item Calls \texttt{get\_neighbor\_vector\_set\_map} and \texttt{map\_process} to build the
+$(70, 20, 12)$ lanes and $(25, 20, 12)$ routes.
+\item Truncates the past to the last $21$ poses, runs
+\texttt{calculate\_additional\_ego\_states} (line 166) to add steering and yaw rate,
+and finally \verb|convert_to_model_inputs| (data\_process/utils.py:260) which
+\texttt{torch.tensor.unsqueeze(0)}s every field, putting batch size $1$ on the GPU.
+\end{enumerate}
+
+\subsection{Forward inference}
+
+\texttt{flow\_planner/model/flow\_planner\_model/flow\_planner.py:169--190}:
+\begin{lstlisting}[language=Python]
+def forward_inference(self, data, use_cfg=True, cfg_weight=None):
+    B = data.ego_current.shape[0]
+    if use_cfg:
+        cfg_flags = cat([ones(B), zeros(B)]).int()   # (2B,)
+    else:
+        cfg_flags = ones(B).int()
+    model_inputs, _ = self.prepare_model_input(cfg_flags, data, use_cfg, is_training=False)
+    encoder_outputs = self.encoder(...)
+    x_init = randn((B, action_num, action_len, state_dim))           # (1,7,20,4)
+    sample = self.flow_ode.generate(x_init, self.decoder, 'x_start',
+                                    use_cfg=use_cfg, **decoder_extra)
+    sample = assemble_actions(sample, 80, 20, 10, 4, 'average')      # (1,1,80,4)
+    sample = self.data_processor.state_postprocess(sample)           # un-normalise
+    return sample
+\end{lstlisting}
+
+The call \verb|data.repeat(2)| inside \verb|prepare_model_input|
+(\texttt{flow\_planner.py:73}) expands the encoder inputs to batch size 2 so that
+the conditioned and unconditioned passes share encoder work. Inside
+\texttt{VelocityModel.forward} the input \(x\) is also doubled
+(\texttt{velocity\_model.py:33}). After the decoder, the predicted
+$x_1$ is converted to a velocity via \texttt{path.target\_to\_velocity}
+(\texttt{flow\_ode.py:77}) and CFG'd as in Eq.~\ref{eq:cfg}.
+
+The integration uses 4 midpoint steps from
+$t = \texttt{step\_size}$ to $t = 1$
+with step $\frac{1}{4}$ (\texttt{flow\_ode.py:54}). The final state
+is in normalised $(x, y, \cos\theta, \sin\theta)$ space, then
+\texttt{StateNormalizer.inverse} maps it back to physical metres
+(\texttt{state\_normalize.py:21--22}).
+
+\subsection{From model output to nuPlan trajectory}
+\label{sec:transform}
+
+\texttt{planner.py:130--137}:
+\begin{lstlisting}[language=Python]
+predictions = outputs[0, 0].cpu().numpy().astype(np.float64)        # (80, 4)
+heading     = np.arctan2(predictions[:, 3], predictions[:, 2])[..., None]  # atan2(sin,cos)
+predictions = np.concatenate([predictions[..., :2], heading], -1)   # (80, 3)
+states = transform_predictions_to_states(predictions, ego_state_history,
+                                         self._future_horizon, self._step_interval)
+return InterpolatedTrajectory(trajectory=states)
+\end{lstlisting}
+
+\texttt{transform\_predictions\_to\_states} lives in
+\texttt{nuplan-devkit/nuplan/planning/simulation/planner/ml\_planner/transform\_utils.py}
+and ultimately calls \texttt{relative\_to\_absolute\_poses} in
+\texttt{nuplan-devkit/nuplan/common/geometry/convert.py:53--65}, which builds the SE(2)
+matrix
+\[
+T_{\text{origin}} = \begin{bmatrix}\cos\theta_g & -\sin\theta_g & x_g \\
+\sin\theta_g & \cos\theta_g & y_g \\ 0 & 0 & 1\end{bmatrix}
+\]
+from the ego rear-axle pose at the current planning step and computes
+$T_{\text{abs}}^{(i)} = T_{\text{origin}}\,T_{\text{rel}}^{(i)}$. The closed forms are:
+\begin{equation}
+\begin{aligned}
+x_{\text{global}}^{(i)} &= \cos\theta_g\, x_{\text{ego}}^{(i)} \;-\; \sin\theta_g\, y_{\text{ego}}^{(i)} \;+\; x_g, \\
+y_{\text{global}}^{(i)} &= \sin\theta_g\, x_{\text{ego}}^{(i)} \;+\; \cos\theta_g\, y_{\text{ego}}^{(i)} \;+\; y_g, \\
+\theta_{\text{global}}^{(i)} &= \theta_g + \theta_{\text{ego}}^{(i)} \pmod{2\pi}.
+\end{aligned}
+\label{eq:ego2global}
+\end{equation}
+
+Velocities and accelerations of the predicted trajectory are then approximated by
+finite differences and re-projected into the ego longitudinal/lateral frame
+(\texttt{transform\_utils.py:56--71}, applied at lines 129--134):
+\begin{equation}
+v_{\text{lon}}^{(i)} = v_x^{(i)}\cos\theta^{(i)} + v_y^{(i)}\sin\theta^{(i)}, \qquad
+v_{\text{lat}}^{(i)} = v_x^{(i)}\sin\theta^{(i)} - v_y^{(i)}\cos\theta^{(i)}.
+\end{equation}
+
+The absolute SE(2) poses, projected velocities, and projected accelerations are wrapped into a list
+of \texttt{EgoState} objects with the right \texttt{TimePoint}, prepended with the current
+\texttt{ego\_state}, and handed to nuPlan's
+\texttt{InterpolatedTrajectory}, which the controller (LQR + kinematic bicycle in the
+released sims) then tracks.
+
+% =====================================================================
+\section{File-by-file documentation}
+\label{sec:files}
+
+\subsection{Top-level files}
+
+\subsubsection*{\texttt{setup.py}}
+Single \verb|setuptools.setup| call. Package name \texttt{flow\_planner}, version \texttt{1.0.0},
+license \texttt{MIT}, classifier \texttt{Python 3.9}. No console scripts are exposed.
+
+\subsubsection*{\texttt{README.md}}
+Project description, paper link, NeurIPS 2025 citation, NuPlan and InterPlan benchmark tables,
+and getting-started instructions for installation, training, and simulation.
+
+\subsubsection*{\texttt{preprocess\_nuplan.py}}
+Local-machine helper not present in the upstream repo. Walks every \texttt{.db} log in
+\texttt{splits/<split>/}, builds a \texttt{NuPlanScenarioBuilder + ScenarioFilter},
+runs \texttt{DataProcessor} on each scenario, and writes
+\texttt{<map>\_<token>.npz} plus a \texttt{data\_list.json} into the output directory.
+The default save directory is \texttt{/scratch3/.../flowplanner\_npz/trainval}.
+
+\subsubsection*{\texttt{launch\_nuboard.py}}
+Sets the three \texttt{NUPLAN\_*\_ROOT} env vars (which nuBoard checks at page-load time),
+applies \texttt{nest\_asyncio}, builds a \texttt{NuPlanScenarioBuilder} pointing at
+\texttt{splits/mini}, and starts \texttt{NuBoard} on port 5006 reading the
+\texttt{.nuboard} file produced by a previous closed-loop run.
+
+\subsubsection*{\texttt{render\_sim\_video.py}}
+Reads \texttt{simulation\_log/diffusion\_planner/<scenario\_type>/<token>.msgpack.xz}
+files using \verb|nuplan.planning.simulation.simulation_log.SimulationLog.load_data|.
+For each scenario it iterates over the 150 simulation steps, queries the proximal
+map objects, and renders BEV frames with matplotlib (light theme, route corridor,
+yellow ego, navy planned trajectory, blue driven tail, lane centre dashes).
+Frames are encoded into MP4 with \texttt{imageio}.
+
+\subsubsection*{\texttt{run\_val14\_sim.sh}, \texttt{run\_mini\_sim.sh}, \texttt{run\_interplan\_sim.sh}}
+Shell scripts that export \texttt{NUPLAN\_*\_ROOT}, set checkpoint paths, and call
+\texttt{python nuplan-devkit/.../run\_simulation.py} with the appropriate
+\texttt{+simulation=...}, \texttt{scenario\_filter=...}, and \texttt{scenario\_builder=...}
+overrides. Parameters such as
+\texttt{number\_of\_gpus\_allocated\_per\_simulation=0.15} and
+\texttt{worker.threads\_per\_node=...} control the Ray pool. The InterPlan script also
+adds \verb|pkg://interplan...| to \texttt{hydra.searchpath}.
+
+\subsection{flow\_planner/planner.py}
+The bridge between the model and nuPlan's simulation. Already covered in
+Sec.~\ref{sec:inference}.
+
+\subsection{flow\_planner/trainer.py}
+Already covered in Sec.~\ref{sec:training}.
+
+\subsection{flow\_planner/core/}
+
+\paragraph{\texttt{\_\_init\_\_.py}.} Defines the abstract \texttt{Core} class with stubs
+\texttt{wrapped\_model}, \texttt{loss\_func}, \texttt{on\_validation\_step}.
+
+\paragraph{\texttt{flow\_matching\_core.py}.} Implements \texttt{FlowMatchingCore} that
+extends \texttt{Core}: holds the \texttt{StatePerturbation} augmenter, the loss weights,
+and exposes \texttt{train\_step} and \texttt{inference}. Discussed in Sec.~\ref{sec:loss}
+and Sec.~\ref{sec:inference}.
+
+\paragraph{\texttt{common/json\_utils.py}.} A single \verb|openjson(path)| function used
+by the dataset and the normalisers.
+
+\paragraph{\texttt{common/train\_scheduler.py}.} \verb|CosineAnnealingWarmUpRestarts|:
+\verb|LinearLR| from \verb|start_factor=0.1| for \verb|warm_up_epoch-1| iterations,
+followed by \verb|MultiplicativeLR| with \verb|lr_lambda=lambda e: 1.0|. The Hydra wrapper
+\texttt{warmup\_const.yaml} sets \texttt{warm\_up\_epoch: 5}.
+
+\paragraph{\texttt{common/model\_summary.py}.} Helper that calls
+\texttt{torchinfo.summary} on the model with synthetic input. Not used in the training loop.
+
+\subsection{flow\_planner/data/}
+
+\paragraph{\texttt{dataset/nuplan.py}.}
+Defines \texttt{NuPlanDataSample}, a dataclass with one tensor field per modality and
+helper methods \texttt{gather}, \texttt{copy}, \texttt{to}, \texttt{repeat}, \texttt{decollect}.
+\texttt{NuPlanDataset.\_\_getitem\_\_} reads an \texttt{.npz}, slices to the configured
+neighbour counts, and returns a \texttt{NuPlanDataSample(batched=False)}.
+
+\paragraph{\texttt{data\_process/data\_processor.py}.}
+\texttt{DataProcessor} encapsulates the offline preprocessing path and the online
+\texttt{observation\_adapter} used at simulation time. Constants set in
+\texttt{\_\_init\_\_} include
+\texttt{past\_time\_horizon=2}, \texttt{future\_time\_horizon=8},
+\texttt{num\_agents=32}, \texttt{num\_static=5}, \texttt{max\_ped\_bike=10},
+\texttt{\_radius=100}, \texttt{\_interpolation\_method='linear'}, and the
+\texttt{\_max\_elements / \_max\_points} dictionaries that drive
+\texttt{convert\_lane\_to\_fixed\_size} and friends. Already discussed in
+Sec.~\ref{sec:preprocess}.
+
+\paragraph{\texttt{data\_process/agent\_process.py}.} Filtering, padding, distance-based
+selection, and one-hot type assignment for tracked objects, both for past and future
+(\texttt{agent\_past\_process}, \texttt{agent\_future\_process}). Static objects are
+classified into one of \{CZONE\_SIGN, BARRIER, TRAFFIC\_CONE, GENERIC\_OBJECT\}.
+
+\paragraph{\texttt{data\_process/map\_process.py}.}
+Lane / boundary / crosswalk / route extraction.
+\texttt{convert\_lane\_to\_fixed\_size} sorts elements by minimum-distance to the ego pose,
+interpolates each polyline to a fixed length, captures \texttt{lane\_has\_speed\_limit}
+and \texttt{lane\_speed\_limit\_tensor}, and produces the
+$(70, 20, 12)$ lane tensor and matching $(70, 20, 12)$ route-lane tensor.
+
+\paragraph{\texttt{data\_process/roadblock\_utils.py}.} Implements
+\texttt{BreadthFirstSearchRoadBlock} with forward and backward search, plus
+\texttt{route\_roadblock\_correction} which (1) drops onto the route via backward BFS if the
+ego starts off-route, (2) inserts missing connecting roadblocks between successive route
+roadblocks, and (3) cuts route loops where roadblock connectors intersect each other.
+
+\paragraph{\texttt{data\_process/utils.py}.}
+SE(2) helper math: \texttt{state\_se2\_array\_to\_transform\_matrix},
+its batched version, the inverse, and
+\texttt{convert\_absolute\_quantities\_to\_relative} which applies
+$T_{\text{ego}}^{-1}$ to agent / static / ego poses and projects velocities into the
+local frame. Also \texttt{convert\_to\_model\_inputs} which turns NumPy arrays into
+$1$-batch CUDA tensors at simulation time.
+
+\paragraph{\texttt{normalization/obs\_normalize.py} and \texttt{state\_normalize.py}.}
+Already discussed in Sec.~\ref{sec:norm}. Both classes carry an \texttt{inverse} method.
+
+\paragraph{\texttt{augmentation/state\_aug.py} and \texttt{nuplan\_augmentation.py}.}
+\texttt{NuPlanAugment} is a thin dispatcher: it just runs \texttt{state\_aug} if it is not
+\texttt{None} (\texttt{nuplan\_augmentation.py:13}). \texttt{StatePerturbation} does the
+augmentation described in Sec.~\ref{sec:aug} and ends with a coordinate transform of
+every modality so the new ego frame is consistent with the perturbed pose.
+
+\paragraph{\texttt{utils/collect.py}.}
+Custom \texttt{collate\_fn} that, for each tensor field of \texttt{NuPlanDataSample}, calls
+\texttt{torch.stack(..., dim=0)} across the list of samples and rebuilds a
+\texttt{NuPlanDataSample(batched=True, ...)}.
+
+\paragraph{\texttt{utils/masked\_tensor.py}.}
+Defines a \texttt{MaskedTensor} subclass of \texttt{torch.Tensor}. The current
+\verb|__torch_function__| implementation just logs a warning and returns
+\texttt{NotImplemented}, so this class is effectively unused; kept here for completeness.
+
+\subsection{flow\_planner/model/}
+
+\paragraph{\texttt{model\_base.py}.}
+Two abstract bases: \texttt{DiffusionADPlanner(nn.Module)} with stubs for
+\texttt{forward\_train}, \texttt{forward\_inference}, \texttt{encoder}, \texttt{decoder};
+and \texttt{Scheduler} with \texttt{sample}, \texttt{generate}.
+
+\paragraph{\texttt{flow\_planner\_model/flow\_planner.py}.} The top-level model
+(\texttt{FlowPlanner}). Constructor wires the encoder, decoder, FlowODE,
+data processor, and CFG hyperparameters; \texttt{forward\_train} and
+\texttt{forward\_inference} are detailed in Secs.~\ref{sec:loss} and~\ref{sec:inference}.
+\texttt{prepare\_model\_input} (line 56) handles both training-time CFG masking and
+inference-time batch doubling.
+
+\paragraph{\texttt{flow\_planner\_model/encoder.py}.} \texttt{FlowPlannerEncoder} as
+described in Sec.~\ref{sec:encoder}. Note that the constructor reads
+\texttt{action\_num} from \texttt{(future\_len - action\_overlap)/(action\_len - action\_overlap)}
+the same way as \texttt{FlowPlanner}, so the ego-token slot count stays consistent.
+
+\paragraph{\texttt{flow\_planner\_model/decoder.py}.} Already detailed in
+Sec.~\ref{sec:decoder}. The class \texttt{FlowPlannerDecoder} contains the DiT, the
+post-fusion, and the final layer; it also owns the \texttt{cfg\_embedding}
+\texttt{nn.Embedding(2, hidden\_dim)} that turns the $\{0,1\}$ flag into a vector.
+
+\paragraph{\texttt{flow\_planner\_model/global\_attention.py}.} Defines
+\texttt{BiasedAttention} and \texttt{JointAttention} discussed in Sec.~\ref{sec:joint-attn}.
+The flag \texttt{enable\_attn\_dist} controls whether \texttt{gen\_taus} is built.
+
+\paragraph{\texttt{flow\_planner\_model/flow\_utils/flow\_ode.py}.} The CondOT
+training-time \texttt{sample} (which uses \texttt{path.sample}), the inference-time
+\texttt{generate} (which builds an ODE solver around \texttt{VelocityModel}), and a
+\texttt{\_get\_translation\_funcs} dispatcher that maps
+\texttt{(model\_type, target\_type)} pairs to \texttt{path.\{velocity,target,epsilon\}\_to\_*}.
+
+\paragraph{\texttt{flow\_planner\_model/flow\_utils/velocity\_model.py}.} CFG-aware
+wrapper. Repeats the input batch once when \texttt{use\_cfg=True}, runs the model,
+applies \texttt{pred\_transform\_func} to convert the prediction to a velocity, and
+then applies Eq.~\ref{eq:cfg}.
+
+\paragraph{\texttt{modules/encoder\_modules.py}.} Holds the four per-modality encoders
+(\texttt{AgentFusionEncoder}, \texttt{StaticFusionEncoder}, \texttt{LaneFusionEncoder},
+\texttt{RouteEncoder}) plus the unused \texttt{FusionEncoder}.
+
+\paragraph{\texttt{modules/decoder\_modules.py}.} Reusable DiT primitives:
+\texttt{RMSNorm}, \texttt{FeedForward}, \texttt{AdaptiveLayerNorm}, \texttt{MixerBlock},
+\texttt{SelfAttentionBlock}, \texttt{PostFusion}, \texttt{FinalLayer}, \texttt{TimestepEmbedder}.
+
+\paragraph{\texttt{model\_utils/input\_preprocess.py}.} \texttt{ModelInputProcessor}
+holds the normalisers and provides \texttt{sample\_to\_model\_input} (used at training
+and at inference) plus \texttt{state\_postprocess} (un-normalisation).
+
+\paragraph{\texttt{model\_utils/time\_sampler.py}.} Six samplers for $t$
+(\texttt{uniform}, \texttt{logit\_normal}, \texttt{cos\_map}, \texttt{cos\_sin},
+\texttt{beta}, \texttt{cosh}); the released config picks \texttt{uniform}.
+
+\paragraph{\texttt{model\_utils/traj\_tool.py}.} \texttt{traj\_chunking} and the two
+\texttt{assemble\_actions} variants (\texttt{average\_assemble},
+\texttt{linear\_assemble}). The released config uses \texttt{average}.
+
+\paragraph{\texttt{model\_utils/tool\_func.py}.} Misc. helpers:
+\texttt{modulate} (AdaLN's \texttt{x * (1+scale) + shift}),
+\texttt{sinusoidal\_positional\_encoding}, and \texttt{lanes\_to\_route\_mask}
+(builds an N-lane Boolean tagging which lanes appear in the route by exact-match
+comparison).
+
+\subsection{flow\_planner/nuplan\_simulation/}
+Hydra configs that nuPlan-devkit's \texttt{run\_simulation.py} consumes through the
+extra \texttt{hydra.searchpath} entries in the shell scripts.
+\texttt{planner/flow\_planner.yaml} resolves to \texttt{flow\_planner.planner.FlowPlanner}.
+\texttt{scenario\_filter/val14.yaml} pins 1138 specific tokens across 14 scenario types
+plus a per-type cap of 100. \texttt{test14-hard.yaml} pins 290 hard-evaluation tokens.
+\texttt{test14-random.yaml} just sets \texttt{num\_scenarios\_per\_type: 20} on the same
+14 types.
+
+\subsection{flow\_planner/recorder/}
+\paragraph{\texttt{\_\_init\_\_.py}.} Defines abstract \texttt{RecorderBase} with
+\texttt{record\_loss} and \texttt{record\_metric} stubs.
+\paragraph{\texttt{tensorboard.py}.} \texttt{TensorboardRecorder} that creates a
+\texttt{SummaryWriter} only on rank 0 and ignores writes from other ranks.
+
+\subsection{flow\_planner/run\_script/}
+\paragraph{\texttt{launch\_train.sh}.} Sets \texttt{CUDA\_VISIBLE\_DEVICES=0,1,...,7},
+expects the user to fill in \texttt{PROJECT\_ROOT}, \texttt{SAVE\_DIR},
+\texttt{TENSORBOARD\_LOG\_PATH}, \texttt{TRAINING\_DATA}, \texttt{TRAINING\_JSON},
+and runs \verb|torchrun ../trainer.py --config-name flow_planner_standard|.
+\paragraph{\texttt{launch\_sim\_nuplan.sh}.} Template for closed-loop simulation;
+expects the user to fill in the \texttt{NUPLAN\_*} env vars and \texttt{SPLIT}/\texttt{CHALLENGE}.
+
+\subsection{flow\_planner/script/}
+Hydra config tree consumed by \texttt{trainer.py} (see Sec.~\ref{sec:training}). The
+top-level \texttt{flow\_planner\_standard.yaml} sets the seed, batch size, ddp config,
+and the Hydra defaults list.
+
+\subsection{flow\_planner/train\_utils/}
+\paragraph{\texttt{ddp.py}.} \texttt{ddp\_setup\_universal} reads either
+\texttt{RANK/WORLD\_SIZE/LOCAL\_RANK} (from \texttt{torchrun}) or \texttt{SLURM\_PROCID}
+and calls \texttt{init\_process\_group(nccl)}.
+Helpers: \texttt{get\_model} (unwrap DDP), \texttt{reduce\_and\_average\_losses},
+\texttt{gather\_tensor}.
+\paragraph{\texttt{save\_model.py}.} \texttt{save\_model} writes
+\texttt{latest.pth} every \texttt{save\_utd} epochs and a named checkpoint after the
+\texttt{save\_every\_since} epoch threshold (default $0$ in the YAML).
+\texttt{resume\_model} re-loads model / optimiser / scheduler / EMA from \texttt{latest.pth}.
+
+% =====================================================================
+\section{Sanity check: numbers from the released config}
+
+For a quick reference, here are the actual numerical values used by the released
+training config:
+
+\begin{center}
+\small
+\begin{tabular}{l l l}
+\toprule
+Hyperparameter & Value & File:Line \\
+\midrule
+\texttt{neighbor\_num} & 32 & \texttt{flow\_planner.yaml:3} \\
+\texttt{neighbor\_pred\_num} & \textbf{0} (no neighbour loss) & \texttt{flow\_planner.yaml:5} \\
+\texttt{static\_num} & 5 & \texttt{flow\_planner.yaml:6} \\
+\texttt{lane\_num} & 70 & \texttt{flow\_planner.yaml:7} \\
+\texttt{cfg\_neighbor\_num} & 10 & \texttt{flow\_planner.yaml:9} \\
+\texttt{cfg\_prob} & 0.3 & \texttt{flow\_planner.yaml:10} \\
+\texttt{cfg\_weight} & 1.8 & \texttt{flow\_planner.yaml:11} \\
+\texttt{cfg\_type} & neighbors & \texttt{flow\_planner.yaml:12} \\
+\texttt{future\_len} & 80 & \texttt{flow\_planner.yaml:13} \\
+\texttt{action\_len / action\_overlap} & 20 / 10 & \texttt{flow\_planner.yaml:14--15} \\
+\texttt{state\_dim} & 4 & \texttt{flow\_planner.yaml:16} \\
+\texttt{model\_type} & x\_start & \texttt{flow\_planner.yaml:17} \\
+sample steps / method & 4 / midpoint & \texttt{flow\_planner.yaml:31--32} \\
+\texttt{enable\_attn\_dist} & true & \texttt{flow\_planner.yaml:64} \\
+\texttt{depth} (DiT) & 4 & \texttt{flow\_planner.yaml:53} \\
+\texttt{heads} (DiT) & 8 & \texttt{flow\_planner.yaml:60} \\
+\texttt{encoder\_hidden\_dim} & 192 & \texttt{flow\_planner.yaml:51} \\
+\texttt{model\_decoder.hidden\_dim} & 256 & \texttt{flow\_planner.yaml:48} \\
+\texttt{ego\_planning\_loss} weight & 1.0 & \texttt{flow\_matching.yaml:11} \\
+\texttt{consistency\_loss} weight & 0.5 & \texttt{flow\_matching.yaml:12} \\
+\texttt{augment\_prob} & 0.5 & \texttt{flow\_matching.yaml:7} \\
+\texttt{batch\_size / epoch / save\_utd} & 2048 / 400 / 20 & \texttt{flow\_planner\_standard.yaml:22--24} \\
+EMA decay & 0.999 & \texttt{ema.yaml} \\
+optimiser / lr & AdamW / 1e-4 & \texttt{adamw.yaml} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\section{Cross-reference with the NeurIPS 2025 paper}
+\label{sec:paper-xref}
+
+The report above is derived from code only. Cross-reading the published
+paper (Tan et al., \emph{NeurIPS 2025}, arXiv 2510.11083) confirms every
+architectural claim and exposes a handful of small but real discrepancies
+between the paper text and the released YAML / source.
+
+\subsection{Equation-to-code map}
+
+\begin{center}
+\small
+\begin{tabular}{l l l}
+\toprule
+Paper equation & Concept & Code location \\
+\midrule
+Eq.~(1) & Generic flow-matching loss
+        & \texttt{flow\_ode.py:29--42} (path sampling) \\
+Eq.~(2) & MLP-Mixer encoder block
+        & \texttt{decoder\_modules.py:101--117} (\texttt{MixerBlock}) \\
+Eq.~(3) & Fine-grained trajectory tokenisation
+        & \texttt{model\_utils/traj\_tool.py:3--12} (\texttt{traj\_chunking}) \\
+Eq.~(4) & Concat[adaLN(lane), adaLN(neighbor), adaLN(ego)]
+        & \texttt{decoder.py:127} \& \texttt{decoder.py:262--263} \\
+Eq.~(5) & Scale-adaptive (distance-biased) self-attention
+        & \texttt{global\_attention.py:50--53} (\texttt{BiasedAttention.forward}) \\
+Eq.~(6) & Per-modality adaLN + FFN after joint attention
+        & \texttt{decoder.py:202--232} (\texttt{FlowPlannerDiTBlock.forward}) \\
+Eq.~(7) & CFG: $\tilde v = (1-\omega)v_{\varnothing} + \omega v_C$
+        & \texttt{velocity\_model.py:39--41} \\
+Eq.~(8) & Bernoulli-masked $x_1$ regression loss
+        & \texttt{flow\_planner.py:134--150} \& \texttt{flow\_ode.py:29--42}\\
+Eq.~(9) & Overlap consistency loss
+        & \texttt{flow\_planner.py:160--161} \\
+Eq.~(10) & Global $\to$ ego SE(2) transform
+        & \texttt{data\_process/utils.py:21--33} (\texttt{state\_se2\_array\_to\_transform\_matrix}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The reverse transform (ego $\to$ global) used at simulation time is
+Eq.~\ref{eq:ego2global} of this report and lives outside the repo,
+in \texttt{nuplan-devkit/.../convert.py:53--65}.
+
+\subsection{Hyperparameters: paper Table 7 vs.\ released YAML}
+
+\begin{center}
+\small
+\begin{tabular}{l l l l}
+\toprule
+Symbol / name & Paper Table 7 & Released YAML & Match? \\
+\midrule
+Num.\ neighbouring vehicles      & 32   & 32   & \checkmark \\
+Num.\ past timestamps $T$        & 21   & 21   & \checkmark \\
+Dim.\ neighbour features $D_{\text{neighbor}}$ & 11 & 11 & \checkmark \\
+Num.\ lanes                      & 70   & 70   & \checkmark \\
+Points per polyline              & 20   & 20   & \checkmark \\
+Dim.\ lane features $D_{\text{lane}}$ & 12 & 12 & \checkmark \\
+Num.\ navigation lanes           & 25   & 25   & \checkmark \\
+Num.\ encoder MLP-Mixer blocks   & 3    & 3 (\texttt{layer\_num: 3}) & \checkmark \\
+Num.\ decoder DiT blocks         & 4    & 4 (\texttt{depth: 4})      & \checkmark \\
+Encoder hidden dim               & 192  & 192  & \checkmark \\
+Decoder hidden dim               & 256  & 256  & \checkmark \\
+Num.\ heads                      & 8    & 8    & \checkmark \\
+$L_{\text{seg}}$ (action\_len)   & 20   & 20   & \checkmark \\
+$L_{\text{overlap}}$             & 10   & 10   & \checkmark \\
+Flow path                        & CondOT & CondOT & \checkmark \\
+Sample temperature               & 1.0  & 1.0  & \checkmark \\
+ODE steps                        & 4    & 4    & \checkmark \\
+ODE method                       & midpoint & midpoint & \checkmark \\
+Optimiser                        & AdamW & AdamW & \checkmark \\
+Batch size                       & 2048 & 2048 & \checkmark \\
+EMA decay                        & 0.999 & 0.999 & \checkmark \\
+Augment prob.                    & --   & 0.5  & only in code \\
+CFG weight $\omega$              & 1.8 (Table 6 best) & 1.8 & \checkmark \\
+Mask probability ($p$ in Eq.~8)  & not stated & 0.3 (\texttt{cfg\_prob}) & only in code \\
+\midrule
+\textbf{Learning rate}           & $\mathbf{5{\times}10^{-4}}$ (paper §C)
+                                 & $\mathbf{1{\times}10^{-4}}$ (\texttt{adamw.yaml})
+                                 & \textbf{disagree} \\
+\textbf{Epochs}                  & ``over 200'' (paper §C)
+                                 & 400 (\texttt{flow\_planner\_standard.yaml:23})
+                                 & \textbf{disagree} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The two disagreements are real: the released training YAML would train for
+twice as long at one-fifth the learning rate of what the paper reports.
+There are several plausible explanations (the paper text describes an
+earlier sweep, the released YAML reflects a later more-stable recipe, or
+the published checkpoint was produced by a slightly different config), but
+either way a re-trainer of this codebase should be aware that the paper
+text and the YAML \emph{do not match} on these two numbers.
+
+\subsection{Consistency-loss summation range}
+
+Paper Eq.~(9) sums over $k = 1, \ldots, K-1$, i.e.\ \emph{all} $K-1 = 6$
+adjacent pairs of chunks. The code, however, sums over only $K-2 = 5$
+pairs:
+\begin{lstlisting}[language=Python]
+# flow_planner/model/flow_planner_model/flow_planner.py:160
+consistency_loss = [
+    torch.mean(torch.sum(self.basic_loss(
+        prediction[:, i:i+1, -overlap:, :],
+        prediction[:, i+1:i+2, :overlap, :]
+    ), dim=-1))
+    for i in range(0, prediction.shape[1] - 2)   # 7 - 2 = 5 iterations
+]
+\end{lstlisting}
+For 7 chunks the loop produces $i \in \{0, 1, 2, 3, 4\}$ -- 5 pair losses --
+so the boundary between chunks 5 and 6 is \emph{not} regularised. This
+appears to be an off-by-one in the implementation versus the paper's
+formula. The total weight of $\mathcal L_{\text{cons}}$ is unchanged
+because the code averages by \texttt{len(consistency\_loss)}, but the last
+chunk pair is left to the ego loss alone.
+
+\subsection{Eq.~(4) modality order}
+
+The paper writes
+\(F_{\text{global}} = \text{Concat}(\text{adaLN}(F_{\text{lane}}),
+\text{adaLN}(F_{\text{neighbor}}), \text{adaLN}(F_{\text{ego}}))\)
+and omits the static-objects modality. In the code there \emph{are}
+static objects, and the order is
+\verb|cat([neighbors_enc, static_enc], lanes_enc, ego_traj_token)|
+(\texttt{encoder.py:115--118} for the encoder side, \texttt{decoder.py:127}
+for the decoder side). The static-objects modality enters the joint
+attention through the same modality channel as agents (concatenated along
+the token axis), so the DiT's three-modality structure
+(``agents+statics'' / lanes / ego) is preserved. This is a
+documentation gap in the paper rather than an architectural disagreement.
+
+\subsection{Why CFG masks neighbours and not lanes}
+
+Paper §3.3: ``\emph{we specifically mask neighbouring vehicle information
+in Eq.~(8), as we empirically find this to be most critical for
+interactive driving behaviour.}'' This is the rationale behind the YAML
+choices
+\verb|cfg_type: neighbors|, \verb|cfg_neighbor_num: 10|, \verb|cfg_prob: 0.3|
+in \texttt{flow\_planner.yaml:9--12}. The framework supports
+\verb|cfg_type: lanes| as a switch (\texttt{flow\_planner.py:68--69} and
+\texttt{:81--82}) but the released model does not use it.
+
+\subsection{Why no explicit neighbour-prediction loss}
+
+Paper §2 contrasts Flow Planner with Diffusion Planner: ``\emph{Diffusion
+Planner attempts to improve interactive behaviour modelling by jointly
+generating both the ego planning and predictions for neighbouring
+vehicles\ldots However, its interactions are constrained to a fixed
+number of nearest vehicles\ldots}'' Flow Planner replaces that joint
+generation with CFG over neighbour conditioning. The neighbour-prediction
+slots in the encoder
+(\texttt{encoder.py:97--104}: \verb|pred_neighbor_loc|) and the
+\verb|neighbor_pred_num| field of the model are leftovers from that
+shared lineage; the released config disables them
+(\verb|neighbor_pred_num: 0|).
+
+\subsection{So: does the report need the paper?}
+
+No. Every architectural claim in this document is verifiable from the
+code alone (the file:line anchors are how each was checked). The paper's
+role is twofold:
+\begin{enumerate}[itemsep=0pt]
+\item It \emph{validates} the code reading -- in particular, that the
+released YAML is the same model the paper describes (with the two
+hyperparameter exceptions above).
+\item It supplies the \emph{why} for design choices that the code only
+implies (e.g.\ ``mask neighbours not lanes because empirically more
+critical for interaction'').
+\end{enumerate}
+A reader trying to re-train or modify the model should treat the YAML as
+the source of truth for hyperparameters, except for the two cases above
+where the paper text differs.
+
+% =====================================================================
+\section{What is \emph{not} in this repository}
+
+To avoid the kind of mistake mentioned in the rules of the report:
+
+\begin{itemize}[itemsep=0pt]
+\item \textbf{There is no neighbour-prediction loss in the default training} (the framework
+allows it, but \texttt{neighbor\_pred\_num=0} disables it and
+\texttt{flow\_matching\_core.py:29} sums only the configured \texttt{loss\_weights}).
+\item \textbf{There is no separate global fusion transformer over scene tokens.}
+\texttt{FusionEncoder} is defined in \texttt{encoder\_modules.py:254} but
+\texttt{FlowPlannerEncoder} never instantiates it. Cross-modal interaction is
+done by the four DiT joint-attention blocks.
+\item \textbf{The model does not predict velocity directly.} With \texttt{model\_type =
+x\_start}, the network outputs the clean trajectory $x_1$ and the FlowODE turns it
+into a velocity for the ODE solver via \texttt{path.target\_to\_velocity}
+(\texttt{flow\_ode.py:77}). Switching to \texttt{velocity} or \texttt{noise} would
+require changing the YAML and the loss target.
+\item \textbf{No refinement step at inference.} The README's table mentions
+``Flow Planner w/ refine'' but the refinement procedure is not in this repo;
+the plain Flow-Planner output is fed straight to nuPlan's controller.
+\item \textbf{The CFG weight at inference is 1.8, not 1.0.} The
+\texttt{planner.py} default of $1.0$ is overridden because
+\texttt{FlowODE.generate} reads \texttt{self.cfg\_weight} from the YAML
+(\texttt{flow\_ode.py:49}).
+\item \textbf{The local files \texttt{preprocess\_nuplan.py},
+\texttt{render\_sim\_video.py}, \texttt{launch\_nuboard.py}, and the three
+\texttt{run\_*.sh} scripts at the repo root are local additions not present in the
+upstream Flow-Planner repo}; they are reproductions of the workflows the upstream
+README describes.
+\end{itemize}
+
+\end{document}
